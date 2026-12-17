@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Optional
 import sys
@@ -47,6 +49,40 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+try:
+    # Third Party
+    from lmcache.v1.retrieval_stats import RetrievalStats, capture_retrieval_stats
+    from vllm.v1.metrics.prefill_latency import (
+        record_kv_retrieval,
+        start_request_kv_load,
+    )
+except ImportError:
+    record_kv_retrieval = None
+
+
+@contextmanager
+def _profile_retrieval(request_id: str) -> Iterator[None]:
+    if record_kv_retrieval is None:
+        yield
+        return
+    start = start_request_kv_load(request_id)
+    if start is None:
+        yield
+        return
+    stats = RetrievalStats()
+    completed = False
+    try:
+        with capture_retrieval_stats(stats):
+            yield
+        completed = True
+    finally:
+        record_kv_retrieval(
+            request_id,
+            start,
+            stats.token_ranges if completed else (),
+            stats.mooncake_reads,
+        )
 
 
 class LMCacheAscendConnectorV1Impl(
@@ -415,11 +451,12 @@ class LMCacheAscendConnectorV1Impl(
                 next(layerwise_retriever)
                 self.layerwise_retrievers.append(layerwise_retriever)
             else:
-                ret_token_mask = self.lmcache_engine.retrieve(
-                    tokens[:lmcache_cached_tokens],
-                    token_mask[:lmcache_cached_tokens],
-                    **retrieve_kwargs,
-                )
+                with _profile_retrieval(request.req_id):
+                    ret_token_mask = self.lmcache_engine.retrieve(
+                        tokens[:lmcache_cached_tokens],
+                        token_mask[:lmcache_cached_tokens],
+                        **retrieve_kwargs,
+                    )
 
                 num_retrieved_tokens = ret_token_mask.sum().item()
                 num_expected_tokens = (

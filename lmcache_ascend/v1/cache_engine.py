@@ -6,6 +6,7 @@ LMCacheEngine for Ascend NPU.
 
 # Standard
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+import os
 import queue
 import threading
 import time
@@ -101,6 +102,7 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
             broadcast_object_fn,
         )
         self.is_store_async = self.config.store_async
+        self.profile_retrievals = os.getenv("VLLM_PREFILL_LATENCY") == "1"
         self._store_queue_maxsize = max(0, int(self.config.store_async_max_queue_size))
         if self.is_store_async:
             self._store_queue: Optional[queue.Queue] = None
