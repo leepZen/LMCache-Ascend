@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import nullcontext
+from inspect import signature
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Optional
 import sys
@@ -60,29 +60,11 @@ try:
 except ImportError:
     record_kv_retrieval = None
 
-
-@contextmanager
-def _profile_retrieval(request_id: str) -> Iterator[None]:
-    if record_kv_retrieval is None:
-        yield
-        return
-    start = start_request_kv_load(request_id)
-    if start is None:
-        yield
-        return
-    stats = RetrievalStats()
-    completed = False
-    try:
-        with capture_retrieval_stats(stats):
-            yield
-        completed = True
-    finally:
-        record_kv_retrieval(
-            request_id,
-            start,
-            stats.token_ranges if completed else (),
-            stats.mooncake_reads,
-        )
+# Older vLLM collectors only accept token ranges and native read timings.
+_RECORD_LOAD_FAILURE = (
+    record_kv_retrieval is not None
+    and "failed" in signature(record_kv_retrieval).parameters
+)
 
 
 class LMCacheAscendConnectorV1Impl(
@@ -297,6 +279,45 @@ class LMCacheAscendConnectorV1Impl(
         if getattr(self, "_gdn_restore_enabled", False):
             engine._gdn_full_impl = self
 
+    def _retrieve_with_stats(
+        self,
+        tokens: list[int],
+        mask: torch.Tensor,
+        expected_tokens: int,
+        retrieve_kwargs: dict[str, Any],
+    ) -> tuple[torch.Tensor, int]:
+        """Use the block validation count to flag short loads in the profiler."""
+        request_id = retrieve_kwargs["req_id"]
+        start = (
+            start_request_kv_load(request_id)
+            if record_kv_retrieval is not None
+            else None
+        )
+        stats = RetrievalStats() if start is not None else None
+        capture = capture_retrieval_stats(stats) if stats is not None else nullcontext()
+        count = None
+        try:
+            with capture:
+                retrieved = self.lmcache_engine.retrieve(
+                    tokens, mask, **retrieve_kwargs
+                )
+            count = int(retrieved.sum().item())
+            return retrieved, count
+        finally:
+            if stats is not None and start is not None:
+                status = (
+                    {"failed": count is None or count < expected_tokens}
+                    if _RECORD_LOAD_FAILURE
+                    else {}
+                )
+                record_kv_retrieval(
+                    request_id,
+                    start,
+                    stats.token_ranges if count is not None else (),
+                    stats.mooncake_reads,
+                    **status,
+                )
+
     # Upstream start_load_kv only transfers the primary group's slot_mapping.
     # Multi-group retrieve needs ALL per-group slot mappings on NPU so the
     # connector can DMA each spec's KV plane to the correct paged blocks.
@@ -451,16 +472,14 @@ class LMCacheAscendConnectorV1Impl(
                 next(layerwise_retriever)
                 self.layerwise_retrievers.append(layerwise_retriever)
             else:
-                with _profile_retrieval(request.req_id):
-                    ret_token_mask = self.lmcache_engine.retrieve(
-                        tokens[:lmcache_cached_tokens],
-                        token_mask[:lmcache_cached_tokens],
-                        **retrieve_kwargs,
-                    )
-
-                num_retrieved_tokens = ret_token_mask.sum().item()
                 num_expected_tokens = (
                     lmcache_cached_tokens - request.load_spec.vllm_cached_tokens
+                )
+                ret_token_mask, num_retrieved_tokens = self._retrieve_with_stats(
+                    tokens[:lmcache_cached_tokens],
+                    token_mask[:lmcache_cached_tokens],
+                    num_expected_tokens,
+                    retrieve_kwargs,
                 )
                 if num_retrieved_tokens < num_expected_tokens:
                     logger.error(
